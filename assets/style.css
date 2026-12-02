@@ -224,3 +224,21 @@ body.in-chat .site-footer{display:none}
 @media (max-width:540px){.msg{max-width:88%}.messages{max-height:none;min-height:45vh}}
 @media (max-width:440px){.site-header .wordmark{display:none}.nav-links{gap:12px}.nav-links a:not(.btn){font-size:14px}.nav-links .btn-sm{padding:8px 12px;font-size:14px}}
 .chat-head,.chat-book>div{min-width:0}.chat-book{flex:1}
+
+/* ---------- fees and payments ---------- */
+.pay-title{margin:0 0 4px;font-size:20px}
+.pay-small{margin:12px 0 0;font-size:13px}
+.unlock{margin-top:18px;padding-top:18px;border-top:1px solid var(--hairline)}
+.unlock-teaser p{margin:0 0 6px}
+.unlock-teaser .btn{margin-top:10px}
+.pay-wait{text-align:center;padding:8px 0}
+.pay-wait p{margin:6px 0}
+.spinner{display:inline-block;width:36px;height:36px;border-radius:50%;border:4px solid var(--paper);border-top-color:var(--amber);animation:spin 1s linear infinite;margin-bottom:8px}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spinner{animation-duration:3s}}
+.contact-phone{font-size:28px;font-weight:800;margin:6px 0 14px;letter-spacing:.5px}
+.contact-actions{display:flex;gap:10px;flex-wrap:wrap}
+.contact-actions .btn{flex:1;min-width:120px}
+.pending-tag{font-size:12px;font-weight:700;color:var(--coral-ink)}
+.consent{align-items:flex-start;font-size:14px;line-height:1.4;min-height:0;padding-top:4px}
+.consent input{margin-top:1px;flex:none}

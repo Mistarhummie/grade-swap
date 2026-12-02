@@ -5,15 +5,17 @@
 const cfg = window.GRADESWAP_CONFIG || {};
 const LIVE = !!(cfg.SUPABASE_URL && !cfg.SUPABASE_URL.startsWith("YOUR") && cfg.SUPABASE_ANON_KEY && !cfg.SUPABASE_ANON_KEY.startsWith("YOUR") && window.supabase);
 const sb = LIVE ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, { auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true } }) : null;
-const SELLER_SHARE = cfg.SELLER_SHARE || 0.9;
+const UNLOCK_FEE = cfg.UNLOCK_FEE || 30;
+// Posting fee by book price (KES 20 to 50). The payment server decides the real amount; this only shows it.
+const postingFee = price => { const p = Number(price) || 0; return p <= 500 ? 20 : p <= 1000 ? 30 : p <= 1500 ? 40 : 50; };
 const BUCKET = "listing-photos";
 const MAX_PHOTOS = 4;
 
 const GRADES = ["PP1","PP2","Grade 1","Grade 2","Grade 3","Grade 4","Grade 5","Grade 6","Grade 7","Grade 8","Grade 9","Grade 10","Grade 11","Grade 12","Form 4"];
 const CONDITIONS = ["Like new","Good — some writing","Fair — well used but complete"];
-const STATUS_LABEL = { available: "Available", reserved: "Reserved", sold: "Sold" };
+const STATUS_LABEL = { pending: "Awaiting posting fee", available: "Available", reserved: "Reserved", sold: "Sold" };
 const SAFE_SPOTS = ["Supermarket entrance", "Shopping mall", "School gate", "Police station front", "Busy matatu stage", "Petrol station"];
-const SAFETY_TEXT = "For your safety, keep all chats and payments in GradeSwap. Never pay a seller directly or share your M-Pesa PIN, and meet in a busy public place during the day.";
+const SAFETY_TEXT = "For your safety, chat in GradeSwap and meet in a busy public place during the day. Check the book before you pay the seller, never send money before you have it, and never share your M-Pesa PIN with anyone.";
 
 const app = document.getElementById("app");
 let session = null;
@@ -41,7 +43,6 @@ const timeAgo = iso => {
 };
 const clock = iso => new Date(iso).toLocaleTimeString("en-KE", { hour: "2-digit", minute: "2-digit" });
 const when = iso => new Date(iso).toLocaleString("en-KE", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-const ref = () => "GS-" + Math.random().toString(36).slice(2, 7).toUpperCase();
 // Phone numbers and long number strings (tills, paybills) are hidden in chat so deals stay safe inside GradeSwap.
 const PHONE_RE = /(?:\+?254|0)\s?[17]\d{2}[\s-]?\d{3}[\s-]?\d{3}|\b\d{5,}\b/g;
 const hasContact = s => { PHONE_RE.lastIndex = 0; return PHONE_RE.test(s); };
@@ -82,7 +83,8 @@ function validate(form) {
   form.querySelectorAll("[required]").forEach(el => {
     const err = form.querySelector(`#${el.id}-err`);
     let msg = "";
-    if (!el.value.trim()) msg = "Please fill this in.";
+    if (el.type === "checkbox") { if (!el.checked) msg = "Please tick this to continue."; }
+    else if (!el.value.trim()) msg = "Please fill this in.";
     else if (el.type === "number" && (+el.value < 1)) msg = "Enter a price above 0.";
     else if (el.dataset.phone && !/^(\+?254|0)[17]\d{8}$/.test(el.value.replace(/\s/g, ""))) msg = "Enter a Kenyan phone number, e.g. 0712 345 678.";
     if (err) err.textContent = msg;
@@ -119,6 +121,8 @@ const demo = {
     description: "Sample listing to show how GradeSwap looks.", photos: [], status: i === 5 ? "sold" : "available",
     created_at: new Date(Date.now() - (i + 1) * DAY / 3).toISOString(), sample: true })),
   phone: "",
+  unlocked: new Set(),
+  pending: null,
   conversations: [],
   messages: []
 };
@@ -134,7 +138,7 @@ const db = {
   async search({ q = "", grade = "", school = "", area = "" }) {
     if (!LIVE) {
       const has = (v, s) => !s || (v || "").toLowerCase().includes(s.toLowerCase());
-      return demo.listings.filter(l => l.status !== "sold" && (!grade || l.grade === grade) && has(l.school, school) && has(l.area, area) &&
+      return demo.listings.filter(l => !["sold", "pending"].includes(l.status) && (!grade || l.grade === grade) && has(l.school, school) && has(l.area, area) &&
         (has(l.title, q) || has(l.publisher, q)));
     }
     const clean = s => s.replace(/[%,()*]/g, " ").trim();
@@ -161,7 +165,7 @@ const db = {
   },
   async create(row, files) {
     if (!LIVE) {
-      const l = { ...row, id: "demo-" + Date.now(), seller_id: "demo-user", status: "available", created_at: new Date().toISOString(),
+      const l = { ...row, id: "demo-" + Date.now(), seller_id: "demo-user", status: "pending", created_at: new Date().toISOString(),
         photos: files.map(f => URL.createObjectURL(f)), sample: true };
       demo.listings.unshift(l);
       return l;
@@ -174,7 +178,7 @@ const db = {
       if (error) throw error;
       photos.push(sb.storage.from(BUCKET).getPublicUrl(path).data.publicUrl);
     }
-    const { data, error } = await sb.from("listings").insert({ ...row, seller_id: session.user.id, photos }).select().single();
+    const { data, error } = await sb.from("listings").insert({ ...row, seller_id: session.user.id, status: "pending", photos }).select().single();
     if (error) throw error;
     return data;
   },
@@ -197,13 +201,37 @@ const db = {
   },
   async savePhone(phone) {
     if (!LIVE) { demo.phone = phone; return; }
-    const { error } = await sb.from("seller_contacts").upsert({ user_id: session.user.id, phone, display_name: session.user.user_metadata?.full_name || session.user.email });
+    const { error } = await sb.from("seller_contacts").upsert({ user_id: session.user.id, phone, share_consent: true, display_name: session.user.user_metadata?.full_name || session.user.email });
     if (error) throw error;
   },
-  async order(row) {
-    if (!LIVE) return;
-    const { error } = await sb.from("orders").insert(row);
+  // The seller's number, only once this buyer has paid to unlock it.
+  async contact(l) {
+    if (!session) return null;
+    if (!LIVE) return demo.unlocked.has(l.id) ? { name: l.seller_name, phone: "0712 000 000" } : null;
+    const { data, error } = await sb.rpc("get_seller_contact", { p_listing: l.id });
     if (error) throw error;
+    return data && data[0] && data[0].phone ? data[0] : null;
+  },
+  // Start an M-Pesa PIN prompt through the payment server.
+  async payStart(purpose, l, phone) {
+    if (!LIVE) { demo.pending = { purpose, id: l.id, at: Date.now() }; return { reference: "demo", amount: purpose === "listing" ? postingFee(l.price) : UNLOCK_FEE }; }
+    const r = await fetch("/api/pay", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + session.access_token },
+      body: JSON.stringify({ purpose, listing_id: l.id, phone }) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "Payment couldn't start. Try again.");
+    return data;
+  },
+  async payStatus(reference) {
+    if (!LIVE) {
+      if (Date.now() - demo.pending.at < 2500) return { status: "pending" };
+      if (demo.pending.purpose === "listing") demo.listings.find(x => x.id === demo.pending.id).status = "available";
+      else demo.unlocked.add(demo.pending.id);
+      return { status: "success" };
+    }
+    const r = await fetch("/api/pay-status?reference=" + encodeURIComponent(reference), { headers: { authorization: "Bearer " + session.access_token } });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "Couldn't check the payment.");
+    return data;
   },
 
   /* chat */
@@ -321,12 +349,63 @@ function signInCard(title, text, returnTo) {
   document.getElementById("google").onclick = () => signIn(returnTo);
 }
 
+/* ---------- M-Pesa payment panel (posting fee or unlock fee) ---------- */
+function payPanel(box, { purpose, listing, phone = "", title, note, button, onSuccess }) {
+  const amount = purpose === "listing" ? postingFee(listing.price) : UNLOCK_FEE;
+  const pid = "pay-" + purpose;
+  box.innerHTML = `
+    <h2 class="pay-title">${esc(title)}</h2>
+    <p class="meta" style="margin:0 0 14px">${esc(note)}</p>
+    <form id="${pid}" novalidate>
+      <label for="${pid}-phone">M-Pesa number</label>
+      <input id="${pid}-phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0712 345 678" data-phone="1" value="${esc(phone)}" required>
+      <div class="err" id="${pid}-phone-err"></div>
+      <button class="btn btn-amber btn-block" style="margin-top:14px" type="submit">${esc(button || `Pay KES ${amount} with M-Pesa`)}</button>
+    </form>
+    <p class="meta pay-small">You'll get an M-Pesa PIN prompt on your phone. Payments are processed securely by Paystack.</p>`;
+  const form = box.querySelector("form");
+  clearOnInput(form);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!validate(form)) return;
+    const btn = form.querySelector("button"); btn.disabled = true; btn.textContent = "Sending PIN prompt…";
+    try {
+      const start = await db.payStart(purpose, listing, form.querySelector("input").value.replace(/\s/g, ""));
+      if (start.status === "success") return onSuccess();
+      box.innerHTML = `<div class="pay-wait" role="status"><span class="spinner" aria-hidden="true"></span>
+        <h2 class="pay-title">Check your phone</h2>
+        <p>Enter your M-Pesa PIN to pay <strong>KES ${start.amount || amount}</strong> to GradeSwap.</p>
+        <p class="meta" id="pay-msg">Waiting for M-Pesa…</p></div>`;
+      const t0 = Date.now();
+      while (Date.now() - t0 < 180000) {
+        await new Promise(r => setTimeout(r, 4000));
+        if (!box.isConnected) return; // the visitor left the page
+        const s = await db.payStatus(start.reference).catch(() => ({ status: "pending" }));
+        if (s.status === "success") return onSuccess();
+        if (s.status === "failed") throw new Error(s.message || "The payment didn't go through.");
+      }
+      throw new Error("We didn't get a confirmation from M-Pesa. If money left your account, it will still be applied in a few minutes.");
+    } catch (err) {
+      payPanel(box, { purpose, listing, phone: form.querySelector("input").value, title, note, button, onSuccess });
+      const e2 = box.querySelector(".err"); e2.textContent = err.message;
+    }
+  };
+}
+function contactCard(c, l) {
+  const intl = String(c.phone).replace(/\s/g, "").replace(/^0/, "254").replace(/^\+/, "");
+  const wa = `https://wa.me/${intl}?text=${encodeURIComponent(`Hi ${c.name}, I saw your book "${l.title}" on GradeSwap. Is it still available?`)}`;
+  return `<h2 class="pay-title">${esc(c.name)}'s number</h2>
+    <p class="contact-phone">${esc(c.phone)}</p>
+    <div class="contact-actions"><a class="btn btn-navy" href="tel:${esc(intl.replace(/^254/, "+254"))}">Call</a><a class="btn btn-outline" href="${esc(wa)}" target="_blank" rel="noopener">WhatsApp</a></div>
+    <p class="meta pay-small">Agree a busy public place to meet, and check the book before you pay.</p>`;
+}
+
 /* ---------- views ---------- */
 async function viewHome(q) {
   app.innerHTML = `
   <section class="search-hero"><div class="container">
     <h1>Used school books, <em>matched to your school and grade.</em></h1>
-    <p>Chat with sellers, meet safely, and pay through GradeSwap with M-Pesa.</p>
+    <p>Find books near you, chat with sellers for free, and meet safely.</p>
     <form class="search" id="search" role="search">
       <div class="q"><label class="sr-only" for="q">Book title or publisher</label><input id="q" name="q" placeholder="Book title or publisher" value="${esc(q.q)}"></div>
       <div><label class="sr-only" for="grade">Grade</label><select id="grade" name="grade">${opts(GRADES, q.grade, "Any grade")}</select></div>
@@ -415,29 +494,20 @@ async function viewBook(id) {
           <dt>Listed</dt><dd>${timeAgo(l.created_at)}</dd>
         </dl>
         ${l.description ? `<p>${esc(l.description)}</p>` : ""}
-        ${mineListing ? `<div class="panel"><h2 style="margin:0 0 6px;font-size:20px">This is your listing</h2><p class="meta" style="margin:0 0 14px">Messages from buyers about it appear in your chats.</p><a class="btn btn-navy btn-block" href="#/chats">Open my chats</a></div>` : `
+        ${mineListing ? `<div class="panel" id="ownbox">${l.status === "pending" ? "" : `<h2 class="pay-title">This is your listing</h2><p class="meta" style="margin:0 0 14px">Messages from buyers about it appear in your chats.</p><a class="btn btn-navy btn-block" href="#/chats">Open my chats</a>`}</div>` : `
         <div class="panel" id="buybox">
           ${available ? `
-          <h2 style="margin:0 0 4px;font-size:20px">Interested in this book?</h2>
-          <p class="meta" style="margin:0 0 16px">Ask the seller anything and agree on a safe meetup, all inside GradeSwap.</p>
+          <h2 class="pay-title">Interested in this book?</h2>
+          <p class="meta" style="margin:0 0 16px">Ask ${esc(l.seller_name || "the seller")} anything in GradeSwap chat. It's free.</p>
           <button class="btn btn-amber btn-block" id="chat-btn" type="button">Chat with ${esc(l.seller_name || "the seller")}</button>
-          <details class="buy-details"><summary>Ready to pay? Request to buy · ${kes(l.price)}</summary>
-          <form id="buy" novalidate style="margin-top:14px">
-            <div class="form-grid">
-              <div><label for="b-name">Your name</label><input id="b-name" autocomplete="name" required><div class="err" id="b-name-err"></div></div>
-              <div><label for="b-phone">M-Pesa phone number</label><input id="b-phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="0712 345 678" data-phone="1" required><div class="err" id="b-phone-err"></div></div>
-              <div class="full"><label for="b-area">Where are you? <span class="hint">(for pick-up or delivery)</span></label><input id="b-area" placeholder="e.g. Rongai" required><div class="err" id="b-area-err"></div></div>
-            </div>
-            <p class="meta" style="margin:12px 0 0">Your number goes only to GradeSwap, never to the seller.</p>
-            <button class="btn btn-navy btn-block" style="margin-top:14px" type="submit">Send buy request</button>
-          </form></details>` : `<a class="btn btn-navy btn-block" href="#/?grade=${encodeURIComponent(l.grade)}">See other ${esc(l.grade)} books</a>`}
+          <div class="unlock" id="unlockbox"></div>` : `<a class="btn btn-navy btn-block" href="#/?grade=${encodeURIComponent(l.grade)}">See other ${esc(l.grade)} books</a>`}
         </div>`}
         ${safetyNote("safety-gap")}
         <div class="safe"><h3>How buying works</h3><ol>
-          <li>Chat with the seller in GradeSwap and agree on a public meetup spot.</li>
-          <li>Send a buy request. We send you GradeSwap's M-Pesa payment details.</li>
-          <li>Meet, check the book, and confirm you have it.</li>
-          <li>We pay the seller. Wrong book? You get your money back.</li></ol></div>
+          <li>Chat with the seller for free and ask about the book.</li>
+          <li>Want to call or WhatsApp them? Unlock their number for KES ${UNLOCK_FEE}.</li>
+          <li>Meet in a busy public place and check the book.</li>
+          <li>Pay the seller for the book when you have it in your hands.</li></ol></div>
       </div>
     </div></div>`;
   app.querySelectorAll(".gallery-thumbs button").forEach(b => b.onclick = () => {
@@ -446,45 +516,51 @@ async function viewBook(id) {
   });
   const chatBtn = document.getElementById("chat-btn");
   if (chatBtn) chatBtn.onclick = async () => {
-    if (!session) return signInCard("Sign in to chat", "Sign in with Google to message the seller. Your phone number stays private.", "/book/" + l.id);
+    if (!session) return signInCard("Sign in to chat", "Sign in with Google to message the seller. Chatting is free.", "/book/" + l.id);
     chatBtn.disabled = true;
     try { location.hash = "#/chat/" + await db.startChat(l); }
     catch (err) { console.error(err); chatBtn.disabled = false; toast("Couldn't open the chat. Please try again."); }
   };
-  const form = document.getElementById("buy");
-  if (!form) return;
-  clearOnInput(form);
-  form.onsubmit = async e => {
-    e.preventDefault();
-    if (!validate(form)) return;
-    const btn = form.querySelector("button[type=submit]"); btn.disabled = true;
-    const code = ref();
-    const row = { ref: code, listing_id: l.id, buyer_name: form["b-name"].value.trim(), buyer_phone: form["b-phone"].value.replace(/\s/g, ""), buyer_area: form["b-area"].value.trim() };
-    try {
-      await db.order(row);
-      const msg = `Hi GradeSwap! I'd like to buy a book.\n\nOrder: ${code}\nBook: ${l.title} (${l.grade})\nPrice: ${kes(l.price)}\nName: ${row.buyer_name}\nPhone: ${row.buyer_phone}\nArea: ${row.buyer_area}`;
-      const box = document.getElementById("buybox");
-      box.innerHTML = `
-        <h2 style="margin:0 0 6px;font-size:20px">Request sent ✓</h2>
-        <p style="margin:0 0 6px">Your order number is <strong>${code}</strong>.</p>
-        <p class="meta" style="margin:0 0 16px">Send it to GradeSwap on WhatsApp to get our M-Pesa payment details. Don't pay the seller directly.</p>
-        <a class="btn btn-navy btn-block" target="_blank" rel="noopener" href="${waLink(msg)}">Send order to GradeSwap</a>`;
-      box.scrollIntoView({ behavior: "smooth", block: "center" });
-    } catch (err) {
-      console.error(err); btn.disabled = false; toast("Couldn't send your request. Please try again.");
-    }
+
+  // Seller viewing their own unpaid listing: pay the posting fee here.
+  const own = document.getElementById("ownbox");
+  if (own && l.status === "pending") {
+    let phone = ""; try { phone = await db.getPhone(); } catch (e) { /* ignore */ }
+    payPanel(own, { purpose: "listing", listing: l, phone,
+      title: `Pay KES ${postingFee(l.price)} to publish`,
+      note: "Your book is saved but hidden. It goes live for parents to find as soon as the posting fee is paid.",
+      onSuccess: () => { toast("Your book is live!"); router(); } });
+  }
+
+  // Buyer: unlock the seller's number.
+  const ub = document.getElementById("unlockbox");
+  if (!ub) return;
+  const showUnlock = async () => {
+    let c = null;
+    try { c = await db.contact(l); } catch (e) { console.error(e); }
+    if (c) { ub.innerHTML = contactCard(c, l); return; }
+    ub.innerHTML = `<div class="unlock-teaser"><p><strong>Want to call or WhatsApp ${esc(l.seller_name || "the seller")}?</strong></p>
+      <p class="meta">Unlock their phone number for KES ${UNLOCK_FEE}. This small fee keeps time-wasters away.</p>
+      <button class="btn btn-outline btn-block" id="unlock-btn" type="button">Unlock number · KES ${UNLOCK_FEE}</button></div>`;
+    document.getElementById("unlock-btn").onclick = () => {
+      if (!session) return signInCard("Sign in to unlock", `Sign in with Google, then pay KES ${UNLOCK_FEE} by M-Pesa to see the seller's number.`, "/book/" + l.id);
+      payPanel(ub, { purpose: "unlock", listing: l,
+        title: `Unlock ${l.seller_name || "the seller"}'s number`,
+        note: `Pay KES ${UNLOCK_FEE} once to see their phone number for this book.`,
+        onSuccess: () => { toast("Number unlocked"); showUnlock(); } });
+    };
   };
+  showUnlock();
 }
 
 async function viewSell() {
   if (!session) return signInCard("Sell your books", "Sign in to list last year's books. It takes about two minutes.", "/sell");
   let phone = "";
   try { phone = await db.getPhone(); } catch (e) { console.error(e); }
-  const pct = Math.round(SELLER_SHARE * 100);
   let spot = null;
   app.innerHTML = `<div class="container page" style="max-width:820px">
     <h1>List a book</h1>
-    <p class="sub">One listing per book. Clear photos of the cover sell faster. When it sells, you receive ${pct}% of your price by M-Pesa.</p>
+    <p class="sub">One listing per book. Clear photos of the cover sell faster. The posting fee is KES 20 to 50 per book, depending on your price, and buyers pay you directly for the book.</p>
     <form class="panel" id="sell" novalidate>
       <div class="form-grid">
         <div class="full"><label for="s-title">Book title</label><input id="s-title" maxlength="120" placeholder="As printed on the cover" required><div class="err" id="s-title-err"></div></div>
@@ -497,7 +573,8 @@ async function viewSell() {
         <div><label for="s-price">Price (KES)</label><input id="s-price" type="number" min="1" step="10" inputmode="numeric" required><div class="err" id="s-price-err"></div><p class="meta" id="s-net" style="margin-top:6px"></p></div>
         <div class="full"><label for="s-desc">Notes <span class="hint">(optional: missing pages, writing inside, edition year)</span></label><textarea id="s-desc" maxlength="600"></textarea></div>
         <div class="full"><label for="s-photos">Photos <span class="hint">(1 to ${MAX_PHOTOS}: cover first, then inside pages)</span></label><input id="s-photos" type="file" accept="image/*" multiple required><div class="err" id="s-photos-err"></div><div class="photo-pick" id="s-preview"></div></div>
-        <div class="full"><label for="s-phone">Your M-Pesa number <span class="hint">(private: only GradeSwap sees it, to pay you)</span></label><input id="s-phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0712 345 678" data-phone="1" value="${esc(phone)}" required><div class="err" id="s-phone-err"></div></div>
+        <div class="full"><label for="s-phone">Your phone number <span class="hint">(hidden until a buyer pays KES ${UNLOCK_FEE} to unlock it)</span></label><input id="s-phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0712 345 678" data-phone="1" value="${esc(phone)}" required><div class="err" id="s-phone-err"></div></div>
+        <div class="full"><label class="check consent"><input type="checkbox" id="s-consent" required> I agree that buyers who pay to unlock it can see my phone number for this book.</label><div class="err" id="s-consent-err"></div></div>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:22px">
         <button class="btn btn-amber" type="submit">Publish listing</button>
@@ -507,7 +584,7 @@ async function viewSell() {
   const form = document.getElementById("sell");
   clearOnInput(form);
   const price = form["s-price"], net = document.getElementById("s-net");
-  price.oninput = () => { net.textContent = +price.value > 0 ? `You receive ${kes(Math.floor(+price.value * SELLER_SHARE))}` : ""; };
+  price.oninput = () => { net.textContent = +price.value > 0 ? `Posting fee: KES ${postingFee(price.value)}` : ""; };
   document.getElementById("s-loc").onclick = async e => {
     const b = e.currentTarget;
     try {
@@ -529,14 +606,14 @@ async function viewSell() {
     const btn = form.querySelector("button[type=submit]"); btn.disabled = true; btn.textContent = "Publishing…";
     try {
       const p = form["s-phone"].value.replace(/\s/g, "");
-      if (p !== phone) await db.savePhone(p);
+      await db.savePhone(p); // also records the seller's consent to share it with unlocking buyers
       const inKenya = spot && spot.lat >= -5 && spot.lat <= 5.5 && spot.lng >= 33 && spot.lng <= 42.5;
       const row = { title: form["s-title"].value.trim(), publisher: form["s-publisher"].value.trim(), grade: form["s-grade"].value,
         school: form["s-school"].value.trim(), area: form["s-area"].value.trim(), condition: form["s-condition"].value,
         price: Math.round(+price.value), description: form["s-desc"].value.trim(), seller_name: myName(),
         lat: inKenya ? spot.lat : null, lng: inKenya ? spot.lng : null };
       const l = await db.create(row, files);
-      toast("Your book is listed!");
+      toast(`Saved. Pay KES ${postingFee(l.price)} to publish it.`);
       location.hash = "#/book/" + l.id;
     } catch (err) {
       console.error(err); btn.disabled = false; btn.textContent = "Publish listing";
@@ -563,7 +640,8 @@ async function viewMy() {
           <p class="meta">${kes(l.price)} · ${esc(l.grade)} · ${timeAgo(l.created_at)}</p></div>
         <div class="row-actions">
           <label class="sr-only" for="st-${esc(l.id)}">Status</label>
-          <select class="status-select" id="st-${esc(l.id)}" data-act="status">${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}"${k === l.status ? " selected" : ""}>${v}</option>`).join("")}</select>
+          ${l.status === "pending" ? `<span class="pending-tag">Hidden: fee not paid</span><a class="btn btn-amber btn-sm" href="#/book/${esc(l.id)}">Pay KES ${postingFee(l.price)} to publish</a>` :
+          `<select class="status-select" id="st-${esc(l.id)}" data-act="status">${Object.entries(STATUS_LABEL).filter(([k]) => k !== "pending").map(([k, v]) => `<option value="${k}"${k === l.status ? " selected" : ""}>${v}</option>`).join("")}</select>`}
           <button class="btn btn-ghost btn-sm" data-act="delete" type="button">Delete</button>
         </div>
       </div>`).join("") : `<div class="empty"><h3>No listings yet</h3><p>List last year's books and turn them into this year's savings.</p><a class="btn btn-navy" href="#/sell">List a book</a></div>`}
@@ -571,7 +649,8 @@ async function viewMy() {
   document.getElementById("out").onclick = signOut;
   app.querySelectorAll(".row").forEach(row => {
     const l = list.find(x => String(x.id) === row.dataset.id);
-    row.querySelector("[data-act=status]").onchange = async e => {
+    const sel = row.querySelector("[data-act=status]");
+    if (sel) sel.onchange = async e => {
       try { await db.setStatus(l.id, e.target.value); toast("Status updated"); }
       catch (err) { console.error(err); toast("Couldn't update. Try again."); }
     };
@@ -627,7 +706,7 @@ async function viewChat(id) {
     <div class="chat-tools">
       <button class="btn btn-ghost btn-sm" id="t-meet" type="button">${pinIcon}<span>Suggest a meetup</span></button>
       <button class="btn btn-ghost btn-sm" id="t-here" type="button">I'm here</button>
-      ${iAmBuyer && l.status === "available" ? `<a class="btn btn-ghost btn-sm" href="#/book/${esc(listingId)}">Pay safely</a>` : ""}
+      ${iAmBuyer && l.status === "available" ? `<a class="btn btn-ghost btn-sm" href="#/book/${esc(listingId)}">Unlock number · KES ${UNLOCK_FEE}</a>` : ""}
     </div>
     <form class="meet-form" id="meet" novalidate hidden>
       <p class="meet-title">Suggest a busy public place</p>
@@ -691,7 +770,7 @@ async function viewChat(id) {
   const compose = document.getElementById("compose"), input = document.getElementById("msg"), warn = document.getElementById("msg-warn");
   input.addEventListener("input", () => {
     input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 140) + "px";
-    warn.textContent = hasContact(input.value) ? "Phone numbers are hidden in chat for your safety. Keep talking and paying inside GradeSwap." : "";
+    warn.textContent = hasContact(input.value) ? (iAmBuyer ? `Phone numbers are hidden in chat. To call the seller, unlock their number for KES ${UNLOCK_FEE} on the book page.` : "Phone numbers are hidden in chat. Buyers can unlock your number on the book page.") : "";
   });
   input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); compose.requestSubmit(); } });
   compose.onsubmit = async e => {
@@ -741,28 +820,27 @@ async function viewChat(id) {
 }
 
 function viewHow() {
-  const pct = Math.round(SELLER_SHARE * 100);
   app.innerHTML = `<div class="container page" style="max-width:960px">
     <h1>How GradeSwap works</h1>
-    <p class="sub">A marketplace for used school books. Chats, meetups and payments all stay inside GradeSwap, so both parents are protected.</p>
+    <p class="sub">A marketplace for used school books. Find books by school and grade, chat for free, unlock a seller's number when you're serious, and meet safely.</p>
     ${safetyNote()}
     <h2 style="font-size:22px;margin-top:32px">Buying</h2>
     <ol class="steps">
       <li class="step"><div class="num">1</div><h3>Find books near you</h3><p>Filter by grade, school and area, or tap "Near me" to see the closest books first.</p></li>
       <li class="step"><div class="num">2</div><h3>Chat and plan a meetup</h3><p>Message the seller in the app and agree on a busy public place and time.</p></li>
-      <li class="step"><div class="num">3</div><h3>Pay GradeSwap, collect</h3><p>Pay GradeSwap by M-Pesa. We pay the seller only after you have the book.</p></li>
+      <li class="step"><div class="num">3</div><h3>Meet, check, then pay</h3><p>Want to call them? Unlock their number for KES ${UNLOCK_FEE}. Pay the seller for the book only once it's in your hands.</p></li>
     </ol>
     <h2 style="font-size:22px">Selling</h2>
     <ol class="steps">
       <li class="step"><div class="num">1</div><h3>Sign in with Google</h3><p>No passwords. Your phone number is never shown to other parents.</p></li>
       <li class="step"><div class="num">2</div><h3>List each book</h3><p>Add the title, publisher, grade, school, price and clear photos.</p></li>
-      <li class="step"><div class="num">3</div><h3>Get paid by M-Pesa</h3><p>When the buyer has the book, you receive ${pct}% of your price.</p></li>
+      <li class="step"><div class="num">3</div><h3>Pay a small posting fee</h3><p>KES 20 to 50 per book, depending on its price. Buyers then pay you directly for the book.</p></li>
     </ol>
     <h2 style="font-size:22px">Questions</h2>
-    <details><summary>Why should we chat only in GradeSwap?</summary><p>Chats in the app are linked to the book and the order, so if anything goes wrong we can see what was agreed and help. Phone numbers are hidden in chat to stop scams that move you to another app or ask you to pay outside GradeSwap.</p></details>
+    <details><summary>Why are phone numbers hidden in chat?</summary><p>Chats in GradeSwap are linked to the book, so if anything goes wrong we can see what was agreed. To call or WhatsApp a seller, unlock their number for KES ${UNLOCK_FEE}. This small fee keeps time-wasters and scammers away from sellers.</p></details>
     <details><summary>How do we find each other?</summary><p>Use "Suggest a meetup" in the chat to pick a busy public place and time, with a map pin. When you arrive, tap "I'm here" to share your location once, so the other parent can get Google Maps directions to you. GradeSwap never tracks your location in the background.</p></details>
-    <details><summary>What does GradeSwap charge?</summary><p>Listing, browsing and chatting are free. When a book sells, GradeSwap keeps ${100 - pct}% and the seller receives ${pct}%.</p></details>
-    <details><summary>What if I get the wrong book?</summary><p>Check the book at the meetup before you confirm. If it doesn't match the listing, you get your money back.</p></details>
+    <details><summary>What does GradeSwap charge?</summary><p>Browsing and chatting are free. Sellers pay a posting fee per book: KES 20 for books up to KES 500, KES 30 up to KES 1,000, KES 40 up to KES 1,500, and KES 50 above that. Buyers pay KES ${UNLOCK_FEE} once to unlock a seller's phone number. The book's price is paid straight to the seller.</p></details>
+    <details><summary>What if it's the wrong book?</summary><p>Check the title, publisher, grade and condition at the meetup before you pay the seller. If it doesn't match, don't pay, and report the listing to GradeSwap on WhatsApp.</p></details>
   </div>`;
 }
 

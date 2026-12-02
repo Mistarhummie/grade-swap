@@ -1,0 +1,6 @@
+{
+  "name": "gradeswap",
+  "private": true,
+  "type": "module",
+  "description": "GradeSwap: used school books marketplace. Static site plus Vercel functions in /api. No dependencies."
+}
